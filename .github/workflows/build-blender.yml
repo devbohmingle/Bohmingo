@@ -1,0 +1,257 @@
+# Builds Blender for Windows with the fast deform playback patch applied.
+#
+# How to run: Actions tab -> "Build patched Blender for Windows" -> Run workflow.
+# The repository must be PUBLIC (free 4-core build machine; private repos get
+# 2 cores and would hit GitHub's 6-hour job limit).
+# The finished Blender appears under "Artifacts" on the run's summary page.
+
+name: Build patched Blender for Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      blender_tag:
+        description: "Blender version to build (git tag, like v5.2.6)"
+        required: true
+        default: "v5.2.6"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.blender_tag }} with fast playback patch
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BL_TAG: ${{ inputs.blender_tag }}
+      NINJA_STATUS: "[%f/%t %p, %es] "
+
+    steps:
+      - name: Prepare Git
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+          git config --global advice.detachedHead false
+          git lfs install --skip-repo
+          git --version
+          git lfs version
+          "Runner image: $env:ImageOS $env:ImageVersion"
+
+      - name: Get the patch from this repository
+        uses: actions/checkout@v5
+
+      - name: Choose build folder and check free space
+        run: |
+          if ($env:BL_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "Blender version must look like v5.2.6 (got '$env:BL_TAG')" }
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free } |
+            ForEach-Object { '{0}:  {1,7:N1} GB free' -f $_.Name, ($_.Free / 1GB) }
+          $d = Get-PSDrive -Name D -PSProvider FileSystem -ErrorAction SilentlyContinue
+          $root = if ($d -and $d.Free -gt 60GB) { 'D:\bl' } else { 'C:\bl' }
+          $drive = Get-PSDrive -Name $root.Substring(0, 1) -PSProvider FileSystem
+          if ($drive.Free -lt 40GB) { Write-Warning ('Only {0:N1} GB free on {1}: the build needs about 30 GB' -f ($drive.Free / 1GB), $drive.Name) }
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $name = 'blender-' + $env:BL_TAG.TrimStart('v') + '-fastplayback-windows-x64'
+          Add-Content -Path $env:GITHUB_ENV -Value "BL_ROOT=$root"
+          Add-Content -Path $env:GITHUB_ENV -Value "BL_NAME=$name"
+          "Build folder: $root"
+          "Output name:  $name"
+
+      - name: Write the Visual Studio environment helper
+        run: |
+          $helper = @'
+          # Dot-source this to load the 64-bit MSVC build environment into the current step.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (-not $vs) { throw 'Visual Studio with the C++ tools was not found on this runner' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $dump = cmd.exe /c "call `"$vcvars`" >nul 2>&1 && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed with exit code $LASTEXITCODE" }
+          foreach ($line in $dump) {
+            if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2]) }
+          }
+          if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw 'cl.exe is not available after vcvars64.bat' }
+          '@
+          Set-Content -Path (Join-Path $env:BL_ROOT 'vsenv.ps1') -Value $helper -Encoding utf8
+          . (Join-Path $env:BL_ROOT 'vsenv.ps1')
+          "Visual Studio: $vs"
+          cl.exe 2>&1 | Select-Object -First 1
+          $global:LASTEXITCODE = 0
+
+      - name: Find the patch file
+        run: |
+          $patches = @(Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter '*.patch' -File -Recurse |
+                       Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' })
+          if ($patches.Count -eq 0) { throw 'No .patch file in this repository. Upload blender-5.2.0-fast-deform-playback.patch (Add file > Upload files).' }
+          if ($patches.Count -gt 1) { throw ('More than one .patch file in this repository, keep only one: ' + (($patches | ForEach-Object Name) -join ', ')) }
+          # Normalise line endings in case an editor changed them.
+          $text = [IO.File]::ReadAllText($patches[0].FullName).Replace("`r`n", "`n")
+          $dest = Join-Path $env:BL_ROOT 'fast-playback.patch'
+          [IO.File]::WriteAllText($dest, $text, [Text.UTF8Encoding]::new($false))
+          Add-Content -Path $env:GITHUB_ENV -Value "BL_PATCH=$dest"
+          "Using $($patches[0].Name) ($($text.Length) bytes)"
+
+      - name: Download Blender source
+        run: |
+          $src = Join-Path $env:BL_ROOT 'src'
+          $env:GIT_LFS_SKIP_SMUDGE = '1'
+          git clone --depth 1 --branch $env:BL_TAG https://projects.blender.org/blender/blender.git $src
+          if ($LASTEXITCODE) { throw "git clone of Blender $env:BL_TAG failed" }
+          Remove-Item Env:GIT_LFS_SKIP_SMUDGE
+          # Data files (icons, fonts, brush assets). The test files are not needed.
+          for ($i = 1; $i -le 3; $i++) {
+            git -C $src lfs pull --exclude='tests'
+            if ($LASTEXITCODE -eq 0) { break }
+            Write-Warning "Download failed (attempt $i of 3), retrying"
+            Start-Sleep -Seconds 30
+          }
+          if ($LASTEXITCODE) { throw 'Downloading Blender data files failed' }
+
+      - name: Download Blender's Windows libraries
+        run: |
+          $src = Join-Path $env:BL_ROOT 'src'
+          git -C $src config submodule.lib/windows_x64.update checkout
+          $env:GIT_LFS_SKIP_SMUDGE = '1'
+          git -C $src submodule update --init --depth 1 --progress lib/windows_x64
+          if ($LASTEXITCODE) { git -C $src submodule update --init --progress lib/windows_x64 }
+          if ($LASTEXITCODE) { throw 'Checking out lib/windows_x64 failed' }
+          Remove-Item Env:GIT_LFS_SKIP_SMUDGE
+          # llvm/debug (about 4 GB) is only used by Debug builds.
+          for ($i = 1; $i -le 3; $i++) {
+            git -C (Join-Path $src 'lib\windows_x64') lfs pull --exclude='llvm/debug'
+            if ($LASTEXITCODE -eq 0) { break }
+            Write-Warning "Download failed (attempt $i of 3), retrying"
+            Start-Sleep -Seconds 30
+          }
+          if ($LASTEXITCODE) { throw 'Downloading the Windows libraries failed' }
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free } |
+            ForEach-Object { '{0}:  {1,7:N1} GB free' -f $_.Name, ($_.Free / 1GB) }
+
+      - name: Apply the patch
+        run: |
+          $src = Join-Path $env:BL_ROOT 'src'
+          git -C $src apply --stat $env:BL_PATCH
+          git -C $src apply --whitespace=nowarn $env:BL_PATCH
+          if ($LASTEXITCODE) { throw "The patch does not apply to Blender $env:BL_TAG" }
+          git -C $src status --short
+
+      - name: Configure (CMake, official release settings)
+        run: |
+          . (Join-Path $env:BL_ROOT 'vsenv.ps1')
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            $env:Path = "$env:ProgramData\chocolatey\bin;$env:Path"
+          }
+          cmake --version | Select-Object -First 1
+          "ninja $(ninja --version)"
+          $src = Join-Path $env:BL_ROOT 'src'
+          $bld = Join-Path $env:BL_ROOT 'build'
+          $out = (Join-Path $env:BL_ROOT "out\$env:BL_NAME").Replace('\', '/')
+          # Same feature set as the official release, minus the Cycles GPU kernels
+          # (those need NVIDIA/AMD/Intel toolkits that this machine does not have).
+          $cmakeArgs = @(
+            '-G', 'Ninja', '-S', $src, '-B', $bld,
+            '-C', (Join-Path $src 'build_files\cmake\config\blender_release.cmake'),
+            '-DCMAKE_BUILD_TYPE=Release',
+            "-DCMAKE_INSTALL_PREFIX=$out",
+            '-DCMAKE_POLICY_VERSION_MINIMUM=3.5',
+            '-DWITH_WINDOWS_RELEASE_PDB=OFF',
+            '-DWITH_CYCLES_CUDA_BINARIES=OFF',
+            '-DWITH_CYCLES_HIP_BINARIES=OFF',
+            '-DWITH_CYCLES_ONEAPI_BINARIES=OFF',
+            '-DWITH_CYCLES_DEVICE_CUDA=OFF',
+            '-DWITH_CYCLES_DEVICE_OPTIX=OFF',
+            '-DWITH_CYCLES_DEVICE_HIP=OFF',
+            '-DWITH_CYCLES_DEVICE_HIPRT=OFF',
+            '-DWITH_CYCLES_DEVICE_ONEAPI=OFF'
+          )
+          cmake @cmakeArgs
+          if ($LASTEXITCODE) { throw 'CMake configure failed' }
+
+      - name: Compile the patched files first
+        run: |
+          . (Join-Path $env:BL_ROOT 'vsenv.ps1')
+          Set-Location (Join-Path $env:BL_ROOT 'build')
+          # Builds only what the patched files need, so a compile problem in the
+          # patch shows up here in minutes instead of after the full build.
+          $patterns = @(
+            'bf_blenkernel\.dir[\\/]intern[\\/]mesh_tangent\.cc\.obj$',
+            'bf_blenkernel\.dir[\\/]intern[\\/]editmesh_tangent\.cc\.obj$',
+            'bf_blenkernel\.dir[\\/]intern[\\/]blender\.cc\.obj$',
+            'bf_draw\.dir[\\/]intern[\\/]draw_cache_extract_mesh\.cc\.obj$',
+            'bf_draw\.dir[\\/]intern[\\/]draw_cache_impl_mesh\.cc\.obj$',
+            'bf_draw\.dir[\\/]intern[\\/]draw_context\.cc\.obj$',
+            'bf_draw\.dir[\\/]intern[\\/]mesh_extractors[\\/]extract_mesh_vbo_tan\.cc\.obj$',
+            'cycles_scene\.dir[\\/]mesh\.cpp\.obj$'
+          )
+          $all = @(ninja -t targets all | ForEach-Object { ($_ -split ': ', 2)[0] })
+          $targets = @(foreach ($p in $patterns) { $all | Where-Object { $_ -match $p } | Select-Object -First 1 })
+          "Found $($targets.Count) of $($patterns.Count) patched files:"
+          $targets | ForEach-Object { "  $_" }
+          if ($targets.Count -eq 0) {
+            Write-Warning 'Patched files not found by name; the full build compiles them anyway.'
+            return
+          }
+          ninja @targets
+          if ($LASTEXITCODE) { throw 'A patched file failed to compile. Send the log of this step.' }
+
+      - name: Build Blender (long step, about 2 to 4 hours)
+        run: |
+          . (Join-Path $env:BL_ROOT 'vsenv.ps1')
+          Set-Location (Join-Path $env:BL_ROOT 'build')
+          ninja
+          if ($LASTEXITCODE) { throw 'Build failed. Send the end of this log.' }
+
+      - name: Install into a portable folder
+        run: |
+          . (Join-Path $env:BL_ROOT 'vsenv.ps1')
+          Set-Location (Join-Path $env:BL_ROOT 'build')
+          $log = ninja install 2>&1
+          $code = $LASTEXITCODE
+          $log | Select-Object -Last 25
+          if ($code) {
+            $log | Select-String -Pattern 'error' | Select-Object -First 50
+            throw 'Install failed'
+          }
+
+      - name: Check that the new blender.exe starts
+        timeout-minutes: 10
+        run: |
+          $dir = Join-Path $env:BL_ROOT "out\$env:BL_NAME"
+          $exe = Join-Path $dir 'blender.exe'
+          if (-not (Test-Path $exe)) { throw "blender.exe not found in $dir" }
+          $o = & $exe --background --factory-startup --python-expr "import bpy; print('BLENDER_OK', bpy.app.version_string, bpy.app.build_hash.decode())" 2>&1
+          $o | Select-Object -Last 15
+          if (-not ($o | Select-String -SimpleMatch 'BLENDER_OK')) { throw 'The built blender.exe did not start' }
+          $files = Get-ChildItem $dir -Recurse -File
+          '{0:N0} MB in {1} files' -f (($files | Measure-Object Length -Sum).Sum / 1MB), $files.Count
+          $global:LASTEXITCODE = 0
+
+      - name: Upload the finished Blender
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.BL_NAME }}
+          path: ${{ env.BL_ROOT }}\out
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 6
+
+      - name: Download instructions
+        run: |
+          $summary = @"
+          ## Finished
+
+          Download **$env:BL_NAME** from the **Artifacts** section at the bottom of this page.
+          Then in PowerShell (adjust the path to where the zip was saved):
+
+          ``````powershell
+          Unblock-File "`$HOME\Downloads\$env:BL_NAME.zip"
+          Expand-Archive "`$HOME\Downloads\$env:BL_NAME.zip" -DestinationPath "D:\Blender-Fast"
+          & "D:\Blender-Fast\$env:BL_NAME\blender.exe"
+          ``````
+          "@
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
